@@ -45,7 +45,7 @@ use buzz_core::observer::{
 use clap::Parser;
 use config::{
     AuthAgentArgs, AuthMethodsArgs, AuthenticateArgs, Config, DedupMode, ModelsArgs,
-    MultipleEventHandling, RespondTo, SubscribeMode,
+    DmRespondTo, MultipleEventHandling, RespondTo, SubscribeMode,
 };
 use filter::SubscriptionRule;
 use futures_util::FutureExt;
@@ -536,7 +536,7 @@ fn effective_prompt_author(
 mod inbound_author_gate {
     use super::{
         effective_prompt_author, is_dm_channel, is_owner_or_sibling, pool, refresh_relay_self,
-        relay, OwnerCache, RespondTo,
+        relay, DmRespondTo, OwnerCache, RespondTo,
     };
     use std::collections::HashSet;
 
@@ -570,6 +570,7 @@ mod inbound_author_gate {
     /// workflow attribution by calling the raw-signer policy directly.
     async fn author_allowed(
         respond_to: &RespondTo,
+        dm_respond_to: DmRespondTo,
         allowlist: &HashSet<String>,
         author: &str,
         is_dm: bool,
@@ -577,8 +578,12 @@ mod inbound_author_gate {
         rest_client: &relay::RestClient,
     ) -> bool {
         if is_dm {
-            return match respond_to {
-                RespondTo::Nobody => false,
+            return match (respond_to, dm_respond_to) {
+                (RespondTo::Nobody, _) | (_, DmRespondTo::Nobody) => false,
+                (RespondTo::Allowlist, DmRespondTo::Allowlist) => {
+                    allowlist.contains(author)
+                        || is_owner_or_sibling(author, owner_cache, rest_client).await
+                }
                 _ => is_owner_or_sibling(author, owner_cache, rest_client).await,
             };
         }
@@ -604,6 +609,29 @@ mod inbound_author_gate {
     ) -> bool {
         author_allowed(
             respond_to,
+            DmRespondTo::OwnerOnly,
+            allowlist,
+            author,
+            is_dm,
+            owner_cache,
+            rest_client,
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    pub(super) async fn test_author_allowed_with_dm_policy(
+        respond_to: &RespondTo,
+        dm_respond_to: DmRespondTo,
+        allowlist: &HashSet<String>,
+        author: &str,
+        is_dm: bool,
+        owner_cache: &OwnerCache,
+        rest_client: &relay::RestClient,
+    ) -> bool {
+        author_allowed(
+            respond_to,
+            dm_respond_to,
             allowlist,
             author,
             is_dm,
@@ -618,6 +646,7 @@ mod inbound_author_gate {
         relay_self: Option<String>,
         // None means no authoritative NIP-11 result yet, including at startup.
         refreshed_generation: Option<u64>,
+        dm_respond_to: DmRespondTo,
     }
 
     pub(crate) fn refresh_needed(refreshed_generation: Option<u64>, event_generation: u64) -> bool {
@@ -636,7 +665,14 @@ mod inbound_author_gate {
                 agent_pubkey_hex: agent_pubkey_hex.to_string(),
                 relay_self,
                 refreshed_generation: completed.then_some(0),
+                dm_respond_to: DmRespondTo::OwnerOnly,
             }
+        }
+
+        /// Apply an opt-in direct-message author policy (defaults to `owner-only`).
+        pub(crate) fn with_dm_respond_to(mut self, dm_respond_to: DmRespondTo) -> Self {
+            self.dm_respond_to = dm_respond_to;
+            self
         }
 
         /// Whether delegated workflow attribution is currently available.
@@ -706,6 +742,7 @@ mod inbound_author_gate {
                 effective_prompt_author(event, self.relay_self.as_deref(), &self.agent_pubkey_hex);
             let allowed = author_allowed(
                 respond_to,
+                self.dm_respond_to,
                 allowlist,
                 &effective_author,
                 is_dm,
@@ -3039,7 +3076,9 @@ async fn run_harness(
 
     let relay_rest_client = relay.rest_client();
     let mut author_gate_ctx =
-        InboundAuthorGate::connect(&relay_rest_client, &pubkey_hex, "startup").await;
+        InboundAuthorGate::connect(&relay_rest_client, &pubkey_hex, "startup")
+            .await
+            .with_dm_respond_to(config.dm_respond_to);
 
     relay
         .subscribe_membership_notifications()
@@ -8838,6 +8877,71 @@ mod author_gate_tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_dm_policy_allowlist_and_nobody() {
+        const ALLOWLISTED: &str =
+            "3333333333333333333333333333333333333333333333333333333333333333";
+        let cache = cache_with_sibling();
+        let allowlist = HashSet::from([ALLOWLISTED.to_string()]);
+
+        // Opt-in dm_respond_to=allowlist admits allowlisted authors in DMs when respond_to=allowlist.
+        assert!(
+            inbound_author_gate::test_author_allowed_with_dm_policy(
+                &RespondTo::Allowlist,
+                DmRespondTo::Allowlist,
+                &allowlist,
+                ALLOWLISTED,
+                true,
+                &cache,
+                &dummy_rest_client(),
+            )
+            .await,
+            "allowlisted sender should be accepted in DM when dm_respond_to=allowlist"
+        );
+        // Unlisted stranger is still rejected.
+        assert!(
+            !inbound_author_gate::test_author_allowed_with_dm_policy(
+                &RespondTo::Allowlist,
+                DmRespondTo::Allowlist,
+                &allowlist,
+                STRANGER,
+                true,
+                &cache,
+                &dummy_rest_client(),
+            )
+            .await,
+            "non-allowlisted sender must still be rejected in DM"
+        );
+        // dm_respond_to=allowlist does NOT open DMs when respond_to=anyone.
+        assert!(
+            !inbound_author_gate::test_author_allowed_with_dm_policy(
+                &RespondTo::Anyone,
+                DmRespondTo::Allowlist,
+                &allowlist,
+                ALLOWLISTED,
+                true,
+                &cache,
+                &dummy_rest_client(),
+            )
+            .await,
+            "respond_to=anyone must never admit non-owner DMs"
+        );
+        // dm_respond_to=nobody rejects even the owner in a DM while leaving channels governed by respond_to.
+        assert!(
+            !inbound_author_gate::test_author_allowed_with_dm_policy(
+                &RespondTo::Allowlist,
+                DmRespondTo::Nobody,
+                &allowlist,
+                OWNER,
+                true,
+                &cache,
+                &dummy_rest_client(),
+            )
+            .await,
+            "dm_respond_to=nobody must drop DMs even from owner"
+        );
+    }
+
     // ── sibling verdict caching ───────────────────────────────────────────
     //
     // A sibling lookup that failed because the relay was unreachable is
@@ -9829,6 +9933,7 @@ mod build_mcp_servers_tests {
             session_title: None,
             permission_mode: config::PermissionMode::BypassPermissions,
             respond_to: config::RespondTo::Anyone,
+            dm_respond_to: config::DmRespondTo::OwnerOnly,
             respond_to_allowlist: std::collections::HashSet::new(),
             allowed_respond_to: vec![],
             persona_env_vars: vec![],
@@ -10966,6 +11071,7 @@ mod error_outcome_emission_tests {
             session_title: None,
             permission_mode: config::PermissionMode::BypassPermissions,
             respond_to: config::RespondTo::Anyone,
+            dm_respond_to: config::DmRespondTo::OwnerOnly,
             respond_to_allowlist: HashSet::new(),
             allowed_respond_to: vec![],
             persona_env_vars: vec![],

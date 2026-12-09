@@ -115,6 +115,29 @@ impl std::fmt::Display for RespondTo {
     }
 }
 
+/// Direct-message inbound author gate (opt-in; defaults to `owner-only`).
+///
+/// - `owner-only` — only the agent's verified owner and same-owner siblings (default).
+/// - `allowlist`  — owner/siblings plus pubkeys on `--respond-to-allowlist` (requires `--respond-to=allowlist`).
+/// - `nobody`     — drop all direct messages, including from the owner.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, clap::ValueEnum)]
+pub enum DmRespondTo {
+    #[default]
+    OwnerOnly,
+    Allowlist,
+    Nobody,
+}
+
+impl std::fmt::Display for DmRespondTo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OwnerOnly => f.write_str("owner-only"),
+            Self::Allowlist => f.write_str("allowlist"),
+            Self::Nobody => f.write_str("nobody"),
+        }
+    }
+}
+
 /// Permission mode for agents that support `session/set_config_option` with
 /// `configId: "mode"` (e.g. `claude-agent-acp`).
 ///
@@ -485,6 +508,16 @@ pub struct CliArgs {
     )]
     pub respond_to: RespondTo,
 
+    /// Opt-in direct-message author gate.
+    /// Modes: owner-only (default), allowlist (requires --respond-to=allowlist), nobody.
+    #[arg(
+        long,
+        env = "BUZZ_ACP_DM_RESPOND_TO",
+        default_value = "owner-only",
+        value_enum
+    )]
+    pub dm_respond_to: DmRespondTo,
+
     /// Comma-separated 64-char hex pubkeys for allowlist mode.
     /// Owner pubkey is always implicitly included.
     #[arg(long, env = "BUZZ_ACP_RESPOND_TO_ALLOWLIST", value_delimiter = ',')]
@@ -598,6 +631,8 @@ pub struct Config {
     pub permission_mode: PermissionMode,
     /// Inbound author gate mode.
     pub respond_to: RespondTo,
+    /// Opt-in direct-message author gate mode (defaults to owner-only).
+    pub dm_respond_to: DmRespondTo,
     /// Validated allowlist of pubkey hex strings (used when respond_to == Allowlist).
     pub respond_to_allowlist: HashSet<String>,
     /// Allowed `respond_to` modes. Empty = all modes allowed.
@@ -1140,6 +1175,12 @@ impl Config {
             HashSet::new()
         };
 
+        if args.dm_respond_to == DmRespondTo::Allowlist && args.respond_to != RespondTo::Allowlist {
+            return Err(ConfigError::ConfigFile(
+                "--dm-respond-to=allowlist requires --respond-to=allowlist with --respond-to-allowlist".into(),
+            ));
+        }
+
         // Validate respond_to against the allowed set.
         let allowed_respond_to = if let Some(raw) = args.allowed_respond_to {
             // Validate each entry is a known RespondTo mode.
@@ -1225,6 +1266,7 @@ impl Config {
                 .and_then(sanitize_session_title),
             permission_mode: args.permission_mode,
             respond_to: args.respond_to,
+            dm_respond_to: args.dm_respond_to,
             respond_to_allowlist,
             allowed_respond_to,
             persona_env_vars,
@@ -1246,9 +1288,13 @@ impl Config {
     pub fn summary(&self) -> String {
         let respond_to_detail = match &self.respond_to {
             RespondTo::Allowlist => {
-                format!("respond_to=allowlist({})", self.respond_to_allowlist.len())
+                format!(
+                    "respond_to=allowlist({}) dm_respond_to={}",
+                    self.respond_to_allowlist.len(),
+                    self.dm_respond_to
+                )
             }
-            other => format!("respond_to={other}"),
+            other => format!("respond_to={other} dm_respond_to={}", self.dm_respond_to),
         };
         let allowed_respond_to_detail = if self.allowed_respond_to.is_empty() {
             String::new()
@@ -1603,6 +1649,7 @@ mod tests {
             session_title: None,
             permission_mode: PermissionMode::BypassPermissions,
             respond_to: RespondTo::Anyone,
+            dm_respond_to: DmRespondTo::OwnerOnly,
             respond_to_allowlist: HashSet::new(),
             allowed_respond_to: Vec::new(),
             persona_env_vars: vec![],
